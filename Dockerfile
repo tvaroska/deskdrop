@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 FROM golang:1.26-bookworm AS build
-ARG VERSION=v1.5.1
+ARG VERSION=v1.6.0
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
