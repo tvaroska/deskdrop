@@ -727,7 +727,7 @@ func TestM63TrayCoordinatorNonBlockingFallbackKeepsTickersAndActionsResponsive(t
 		},
 	}
 
-	coord := newTrayCoordinator("", "", 25*time.Millisecond, "tray", "", nil)
+	coord := newTrayCoordinator("", "", 25*time.Millisecond, "tray", "", "", nil)
 	coord.probeInterval = 20 * time.Millisecond
 	coord.hbInterval = 15 * time.Millisecond
 	coord.promptTimeout = 2 * time.Second
@@ -949,5 +949,261 @@ func TestM813CLIWarningSurfaceOnDroppedErrors(t *testing.T) {
 	})
 	if !strings.Contains(stderr4, "WARN failed escalating error bundle") {
 		t.Fatalf("expected error bundle escalation warning on stderr, got:\n%s", stderr4)
+	}
+}
+
+func TestTrayUpdatePolicyManualNotifiesOnceKeepsDrainingAndCancelsConnectOnExit(t *testing.T) {
+	// 1. Policy validation, defaults, env override, and formatting helpers.
+	if got, err := validateUpdatePolicy(""); err != nil || got != "manual" {
+		t.Fatalf("validateUpdatePolicy('') = (%q, %v), want (manual, nil)", got, err)
+	}
+	if got, err := validateUpdatePolicy("manual"); err != nil || got != "manual" {
+		t.Fatalf("validateUpdatePolicy('manual') = (%q, %v), want (manual, nil)", got, err)
+	}
+	if got, err := validateUpdatePolicy("AUTO"); err != nil || got != "auto" {
+		t.Fatalf("validateUpdatePolicy('AUTO') = (%q, %v), want (auto, nil)", got, err)
+	}
+	if _, err := validateUpdatePolicy("prompt-yolo"); err == nil {
+		t.Fatal("expected invalid --update-policy to fail")
+	}
+	if err := cmdTray([]string{"--update-policy", "invalid"}); err == nil {
+		t.Fatal("expected cmdTray with invalid --update-policy to fail")
+	}
+	if (contract.Config{}).NormalizedUpdatePolicy() != "manual" {
+		t.Fatalf("default NormalizedUpdatePolicy = %q, want manual", (contract.Config{}).NormalizedUpdatePolicy())
+	}
+	if (contract.Config{UpdatePolicy: "auto"}).NormalizedUpdatePolicy() != "auto" {
+		t.Fatalf("auto NormalizedUpdatePolicy = %q, want auto", (contract.Config{UpdatePolicy: "auto"}).NormalizedUpdatePolicy())
+	}
+	t.Setenv("DESKDROP_UPDATE_POLICY", "auto")
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "deskdrop.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"service_url":"https://relay.example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envCfg, err := loadConfig(cfgPath)
+	if err != nil || envCfg.NormalizedUpdatePolicy() != "auto" {
+		t.Fatalf("loadConfig DESKDROP_UPDATE_POLICY = (%q, %v), want (auto, nil)", envCfg.UpdatePolicy, err)
+	}
+	if lbl := formatTrayUpdateMenuLabel(""); lbl != "Update DeskDrop" {
+		t.Fatalf("formatTrayUpdateMenuLabel('') = %q", lbl)
+	}
+	if lbl := formatTrayUpdateMenuLabel("v9.9.9"); lbl != "Update DeskDrop (v9.9.9 available)" {
+		t.Fatalf("formatTrayUpdateMenuLabel('v9.9.9') = %q", lbl)
+	}
+	if tip := formatTrayTooltip("v1.6.0", "v9.9.9", "tray", "Connected (CDP)", "Idle"); !strings.Contains(tip, "v1.6.0 -> v9.9.9") {
+		t.Fatalf("formatTrayTooltip missing available version: %q", tip)
+	}
+	if defaultTrayConnectTimeout < 30*time.Second {
+		t.Fatalf("defaultTrayConnectTimeout = %s, want >= 30s for Chrome approval prompt", defaultTrayConnectTimeout)
+	}
+
+	// 2. Manual default: never auto-restarts, notifies once per release, still drains queued tasks,
+	// notifies again on a subsequent newer release, and dedupes concurrent manual menuIDUpdate clicks.
+	var (
+		mu              sync.Mutex
+		remoteVer       = "v9.9.9"
+		taskPending     = true
+		completedDrops  int
+		notifiedVers    []string
+		autoUpdateCalls int
+		manualUpdates   int
+	)
+	rcp := contract.Recipe{
+		Name:  "status-board",
+		Topic: "ops",
+		Steps: []contract.Step{{ID: "s1", URL: "https://status.example.com"}},
+	}
+	task := contract.Task{
+		ID:          "task_manual_upd",
+		Kind:        contract.TaskKindExtract,
+		Recipe:      "status-board",
+		Domain:      "status.example.com",
+		Attempt:     1,
+		MaxAttempts: 2,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/v1/status":
+			_, _ = w.Write([]byte(`{"ok":true,"server_version":"` + remoteVer + `"}`))
+		case "/v1/tasks/claim":
+			if taskPending {
+				taskPending = false
+				_ = json.NewEncoder(w).Encode(contract.ClaimTaskResponse{Task: &task, ResolvedRecipe: &rcp})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(contract.ClaimTaskResponse{})
+		case "/v1/tasks/" + task.ID + "/complete":
+			completedDrops++
+			_, _ = w.Write([]byte(`{"ok":true,"drop_id":"drop_u1","short_id":"u1","message_id":"msg_u1"}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	drv := &fakeDriver{name: "cdp"}
+	coord := newTrayCoordinator("", "", time.Hour, "tray", "", "", nil)
+	coord.retryBaseDelay = time.Millisecond
+	coord.loadCfgFn = func(_ string) (contract.Config, error) {
+		return contract.Config{
+			From:         "win-pc",
+			ServiceURL:   srv.URL,
+			ServiceToken: "desk-tok",
+			FallbackGate: "tray",
+			// UpdatePolicy intentionally omitted -> must default to "manual".
+		}, nil
+	}
+	coord.makeDriverFn = func(_ string, _ *cdp.SessionPool, _ contract.Config) driver.TargetDriver {
+		return drv
+	}
+	coord.onUpdateAvailable = func(ver string) {
+		mu.Lock()
+		notifiedVers = append(notifiedVers, ver)
+		mu.Unlock()
+	}
+	coord.onSelfUpdate = func(manual bool) bool {
+		mu.Lock()
+		if manual {
+			manualUpdates++
+		} else {
+			autoUpdateCalls++
+		}
+		mu.Unlock()
+		return true
+	}
+
+	// Run two sync cycles on v9.9.9: must notify once, never auto-update, and complete queued task.
+	coord.runSyncCycle(context.Background(), false)
+	coord.runSyncCycle(context.Background(), false)
+
+	mu.Lock()
+	if autoUpdateCalls != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 unattended auto-update calls under default manual policy, got %d", autoUpdateCalls)
+	}
+	if len(notifiedVers) != 1 || notifiedVers[0] != "v9.9.9" {
+		mu.Unlock()
+		t.Fatalf("notifiedVers = %v, want [v9.9.9] (exactly once)", notifiedVers)
+	}
+	if completedDrops != 1 {
+		mu.Unlock()
+		t.Fatalf("expected queued task to complete without disconnecting, got completedDrops=%d", completedDrops)
+	}
+	if got := coord.availableUpdate(); got != "v9.9.9" {
+		mu.Unlock()
+		t.Fatalf("availableUpdate() = %q, want v9.9.9", got)
+	}
+
+	// Newer release v9.9.10 fires one additional notification.
+	remoteVer = "v9.9.10"
+	mu.Unlock()
+	coord.runSyncCycle(context.Background(), false)
+
+	mu.Lock()
+	if len(notifiedVers) != 2 || notifiedVers[1] != "v9.9.10" || coord.availableUpdate() != "v9.9.10" {
+		mu.Unlock()
+		t.Fatalf("second release state = (notified=%v, avail=%q), want [v9.9.9 v9.9.10] / v9.9.10", notifiedVers, coord.availableUpdate())
+	}
+	mu.Unlock()
+
+	// 3. Explicit update_policy="auto" opt-in triggers unattended onSelfUpdate(false).
+	autoCoord := newTrayCoordinator("", "", time.Hour, "tray", "auto", "", nil)
+	autoCoord.retryBaseDelay = time.Millisecond
+	autoCoord.loadCfgFn = coord.loadCfgFn
+	autoCoord.makeDriverFn = coord.makeDriverFn
+	var autoFired atomic.Int32
+	autoCoord.onSelfUpdate = func(manual bool) bool {
+		if !manual {
+			autoFired.Add(1)
+		}
+		return true
+	}
+	autoCoord.runSyncCycle(context.Background(), false)
+	if autoFired.Load() != 1 {
+		t.Fatalf("explicit auto update policy triggered %d auto-updates, want 1", autoFired.Load())
+	}
+
+	// 4. Async startup connect honors stopCh cancellation and menuIDUpdate deduplicates concurrent clicks.
+	connectEntered := make(chan struct{})
+	connectCanceled := make(chan struct{})
+	updEntered := make(chan struct{})
+	updRelease := make(chan struct{})
+	var updClicks atomic.Int32
+
+	asyncCoord := newTrayCoordinator("", "", time.Hour, "tray", "manual", "", nil)
+	asyncCoord.probeInterval = time.Hour
+	asyncCoord.loadCfgFn = coord.loadCfgFn
+	asyncCoord.makeDriverFn = coord.makeDriverFn
+	asyncCoord.onTryConnect = func(ctx context.Context, _ bool) {
+		close(connectEntered)
+		<-ctx.Done()
+		close(connectCanceled)
+	}
+	asyncCoord.onSelfUpdate = func(manual bool) bool {
+		if manual {
+			updClicks.Add(1)
+			select {
+			case <-updEntered:
+			default:
+				close(updEntered)
+			}
+			<-updRelease
+		}
+		return false
+	}
+
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		asyncCoord.workerLoop()
+	}()
+
+	<-connectEntered
+	// Even while initial connect is waiting on Chrome approval, menuIDUpdate processes and deduplicates.
+	asyncCoord.actionCh <- trayAction{cmdID: menuIDUpdate}
+	<-updEntered
+	asyncCoord.actionCh <- trayAction{cmdID: menuIDUpdate}
+	// Enqueue a FIFO barrier action so workerLoop is guaranteed to have processed (and dropped)
+	// the duplicate menuIDUpdate before updRelease lets the first update finish.
+	asyncCoord.actionCh <- trayAction{cmdID: menuIDToggleGate}
+	barrierDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(barrierDeadline) {
+		_, _, _, gate, _, _ := asyncCoord.snapshotState()
+		if gate == "auto" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, _, _, gate, _, _ := asyncCoord.snapshotState(); gate != "auto" {
+		close(updRelease)
+		close(asyncCoord.stopCh)
+		<-loopDone
+		t.Fatalf("FIFO barrier menuIDToggleGate did not run while update active: gate=%q", gate)
+	}
+	if !asyncCoord.hasActiveWork() {
+		close(updRelease)
+		close(asyncCoord.stopCh)
+		<-loopDone
+		t.Fatal("expected hasActiveWork() == true while manual update is running")
+	}
+	close(updRelease)
+
+	// Closing stopCh cancels the blocked startup connect context immediately.
+	close(asyncCoord.stopCh)
+	select {
+	case <-connectCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("startup onTryConnect context was not canceled on tray exit")
+	}
+	select {
+	case <-loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("workerLoop hung waiting on startup connect")
+	}
+	if updClicks.Load() != 1 {
+		t.Fatalf("concurrent menuIDUpdate clicks ran %d times, want 1", updClicks.Load())
 	}
 }

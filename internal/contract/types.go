@@ -30,6 +30,7 @@ type Config struct {
 	DebugDir            string   `json:"debug_dir,omitempty"`
 	RecipesURI          string   `json:"recipes_uri,omitempty"`
 	FallbackGate        string   `json:"fallback_gate,omitempty"` // "auto" | "tray"
+	UpdatePolicy        string   `json:"update_policy,omitempty"` // "manual" | "auto"
 	SendErrorBundle     *bool    `json:"send_error_bundle,omitempty"`
 	ForbiddenTerms      []string `json:"forbidden_terms,omitempty"`
 }
@@ -50,6 +51,14 @@ func (c Config) NormalizedFallbackGate() string {
 		return "tray"
 	}
 	return "auto"
+}
+
+// NormalizedUpdatePolicy returns "auto" only when explicitly configured, defaulting to "manual".
+func (c Config) NormalizedUpdatePolicy() string {
+	if strings.EqualFold(strings.TrimSpace(c.UpdatePolicy), "auto") {
+		return "auto"
+	}
+	return "manual"
 }
 
 // NormalizedDriver returns "uia" when explicitly configured, defaulting to "cdp".

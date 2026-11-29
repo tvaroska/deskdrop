@@ -6,5 +6,6 @@
   "browser": "chrome",
   "chrome_session": "Default",
   "fallback_gate": "tray",
+  "update_policy": "manual",
   "send_error_bundle": true
 }

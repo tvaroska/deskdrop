@@ -22,6 +22,10 @@ const (
 	menuIDQuit          = 1009
 	menuIDProfileBase   = 2000
 	maxMenuProfiles     = 32
+
+	// Give users enough time to notice and click Chrome 144+'s "Allow remote debugging?" dialog
+	// after starting or manually updating DeskDrop, before the approval latch trips.
+	defaultTrayConnectTimeout = 45 * time.Second
 )
 
 type trayAction struct {
@@ -43,15 +47,20 @@ type trayCoordinator struct {
 	retryBaseDelay time.Duration
 	pool           *cdp.SessionPool
 
-	mu              sync.Mutex
-	browserStat     string
-	lastAction      string
-	selectedProfile string
-	fallbackGate    string
-	busy            bool
-	connected       bool
-	syncActive      bool
-	activeFallbacks int
+	mu                   sync.Mutex
+	browserStat          string
+	lastAction           string
+	selectedProfile      string
+	fallbackGate         string
+	updatePolicyOverride string
+	updatePolicy         string
+	availableVersion     string
+	notifiedVersion      string
+	busy                 bool
+	connected            bool
+	syncActive           bool
+	updateActive         bool
+	activeFallbacks      int
 
 	promptMu sync.Mutex
 	execMu   sync.Mutex
@@ -59,40 +68,50 @@ type trayCoordinator struct {
 	stopCh   chan struct{}
 	bgWG     sync.WaitGroup
 
-	loadCfgFn       func(string) (contract.Config, error)
-	makeDriverFn    func(string, *cdp.SessionPool, contract.Config) driver.TargetDriver
-	approverFactory func(gate string) FallbackApprover
-	onRefreshUI     func()
-	onTryConnect    func(notifyOnSuccess bool)
-	onRefreshStatus func()
-	onSelectProfile func(prof cdp.BrowserProfile)
-	onSelfUpdate    func(manual bool) bool
+	loadCfgFn         func(string) (contract.Config, error)
+	makeDriverFn      func(string, *cdp.SessionPool, contract.Config) driver.TargetDriver
+	approverFactory   func(gate string) FallbackApprover
+	onRefreshUI       func()
+	onTryConnect      func(ctx context.Context, notifyOnSuccess bool)
+	onRefreshStatus   func()
+	onSelectProfile   func(ctx context.Context, prof cdp.BrowserProfile)
+	onSelfUpdate      func(manual bool) bool
+	onUpdateAvailable func(remoteVer string)
 }
 
-func newTrayCoordinator(cfgPath string, cdpURL string, interval time.Duration, gate string, selectedProfile string, pool *cdp.SessionPool) *trayCoordinator {
+func newTrayCoordinator(cfgPath string, cdpURL string, interval time.Duration, gate string, updatePolicy string, selectedProfile string, pool *cdp.SessionPool) *trayCoordinator {
 	if interval <= 0 {
 		interval = 20 * time.Second
 	}
 	if gate == "" {
 		gate = "auto"
 	}
+	policyOverride := strings.ToLower(strings.TrimSpace(updatePolicy))
+	initialPolicy := "manual"
+	if policyOverride == "auto" || policyOverride == "manual" {
+		initialPolicy = policyOverride
+	} else {
+		policyOverride = ""
+	}
 	return &trayCoordinator{
-		cfgPath:         cfgPath,
-		cdpURL:          cdpURL,
-		interval:        interval,
-		probeInterval:   6 * time.Second,
-		promptTimeout:   defaultFallbackPromptTimeout,
-		hbInterval:      defaultTaskHeartbeatInterval,
-		stepTimeout:     defaultFallbackStepTimeout,
-		pool:            pool,
-		browserStat:     "Checking Chrome...",
-		lastAction:      "Idle (ready)",
-		selectedProfile: selectedProfile,
-		fallbackGate:    gate,
-		actionCh:        make(chan trayAction, 16),
-		stopCh:          make(chan struct{}),
-		loadCfgFn:       loadConfig,
-		makeDriverFn:    makeTargetDriver,
+		cfgPath:              cfgPath,
+		cdpURL:               cdpURL,
+		interval:             interval,
+		probeInterval:        6 * time.Second,
+		promptTimeout:        defaultFallbackPromptTimeout,
+		hbInterval:           defaultTaskHeartbeatInterval,
+		stepTimeout:          defaultFallbackStepTimeout,
+		pool:                 pool,
+		browserStat:          "Checking Chrome...",
+		lastAction:           "Idle (ready)",
+		selectedProfile:      selectedProfile,
+		fallbackGate:         gate,
+		updatePolicyOverride: policyOverride,
+		updatePolicy:         initialPolicy,
+		actionCh:             make(chan trayAction, 16),
+		stopCh:               make(chan struct{}),
+		loadCfgFn:            loadConfig,
+		makeDriverFn:         makeTargetDriver,
 	}
 }
 
@@ -140,10 +159,35 @@ func (c *trayCoordinator) snapshotState() (browserStat, lastAction, selectedProf
 	return c.browserStat, c.lastAction, c.selectedProfile, c.fallbackGate, c.busy, c.connected
 }
 
+func (c *trayCoordinator) availableUpdate() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.availableVersion
+}
+
+func formatTrayUpdateMenuLabel(availVer string) string {
+	if v := strings.TrimSpace(availVer); v != "" {
+		return fmt.Sprintf("Update DeskDrop (%s available)", v)
+	}
+	return "Update DeskDrop"
+}
+
+func formatTrayTooltip(localVer, availVer, gate, browserStat, lastAction string) string {
+	verLabel := localVer
+	if v := strings.TrimSpace(availVer); v != "" {
+		verLabel = fmt.Sprintf("%s -> %s", localVer, v)
+	}
+	tip := fmt.Sprintf("DeskDrop %s [%s]\n%s\n%s", verLabel, gate, browserStat, lastAction)
+	if len(tip) > 120 {
+		tip = tip[:120]
+	}
+	return tip
+}
+
 func (c *trayCoordinator) hasActiveWork() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.activeFallbacks > 0 || c.syncActive
+	return c.activeFallbacks > 0 || c.syncActive || c.updateActive
 }
 
 func (c *trayCoordinator) hasActiveFallback() bool {
@@ -156,10 +200,18 @@ func (c *trayCoordinator) workerLoop() {
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	defer stopCancel()
 
-	if c.onTryConnect != nil {
-		c.onTryConnect(false)
-	}
-	c.startSyncCycle(stopCtx, false)
+	// Run initial Chrome connect off workerLoop so tray menu actions and Exit stay responsive
+	// during the 45s Chrome remote-debugging approval window.
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		if c.onTryConnect != nil {
+			c.onTryConnect(stopCtx, false)
+		}
+		if stopCtx.Err() == nil {
+			c.startSyncCycle(stopCtx, false)
+		}
+	}()
 
 	syncInt := c.interval
 	if syncInt <= 0 {
@@ -189,7 +241,7 @@ func (c *trayCoordinator) workerLoop() {
 					c.bgWG.Add(1)
 					go func() {
 						defer c.bgWG.Done()
-						c.onSelectProfile(prof)
+						c.onSelectProfile(stopCtx, prof)
 					}()
 				}
 			case menuIDConnectChrome:
@@ -200,7 +252,7 @@ func (c *trayCoordinator) workerLoop() {
 						c.pool.ResetApprovalLatch()
 					}
 					if c.onTryConnect != nil {
-						c.onTryConnect(true)
+						c.onTryConnect(stopCtx, true)
 					}
 				}()
 			case menuIDSyncNow:
@@ -218,9 +270,21 @@ func (c *trayCoordinator) workerLoop() {
 				c.setBusy(fbActive, "Fallback gate: "+next)
 			case menuIDUpdate:
 				if c.onSelfUpdate != nil {
+					c.mu.Lock()
+					if c.updateActive {
+						c.mu.Unlock()
+						break
+					}
+					c.updateActive = true
+					c.mu.Unlock()
 					c.bgWG.Add(1)
 					go func() {
-						defer c.bgWG.Done()
+						defer func() {
+							c.mu.Lock()
+							c.updateActive = false
+							c.mu.Unlock()
+							c.bgWG.Done()
+						}()
 						c.onSelfUpdate(true)
 					}()
 				}
@@ -237,7 +301,7 @@ func (c *trayCoordinator) workerLoop() {
 
 func (c *trayCoordinator) startSyncCycle(stopCtx context.Context, manual bool) {
 	c.mu.Lock()
-	if c.syncActive {
+	if c.syncActive || c.updateActive {
 		c.mu.Unlock()
 		return
 	}
@@ -277,8 +341,13 @@ func (c *trayCoordinator) runSyncCycle(stopCtx context.Context, manual bool) {
 	if c.cdpURL != "" {
 		cfg.CDPURL = c.cdpURL
 	}
+	effectivePolicy := cfg.NormalizedUpdatePolicy()
 	c.mu.Lock()
 	cfg.FallbackGate = c.fallbackGate
+	if c.updatePolicyOverride != "" {
+		effectivePolicy = c.updatePolicyOverride
+	}
+	c.updatePolicy = effectivePolicy
 	c.mu.Unlock()
 
 	svcClient := c.newServiceClient(cfg)
@@ -304,11 +373,8 @@ func (c *trayCoordinator) runSyncCycle(stopCtx context.Context, manual bool) {
 		svcClient,
 		resolveHostLabel(cfg),
 		nil,
-		func(_ string) bool {
-			if c.hasActiveFallback() || c.onSelfUpdate == nil {
-				return false
-			}
-			return c.onSelfUpdate(false)
+		func(remoteVer string) bool {
+			return c.handleNewerVersion(remoteVer, effectivePolicy)
 		},
 		dispatchFallback,
 		c.withDriverLock,
@@ -340,6 +406,48 @@ func (c *trayCoordinator) runSyncCycle(stopCtx context.Context, manual bool) {
 	} else if manual {
 		c.setBusy(false, fmt.Sprintf("Queue empty (%s)", stamp))
 	}
+}
+
+func (c *trayCoordinator) handleNewerVersion(remoteVer string, policy string) bool {
+	remoteVer = strings.TrimSpace(remoteVer)
+	if remoteVer == "" {
+		return false
+	}
+	if strings.EqualFold(policy, "auto") {
+		if c.hasActiveFallback() || c.onSelfUpdate == nil {
+			return false
+		}
+		c.mu.Lock()
+		if c.updateActive {
+			c.mu.Unlock()
+			return false
+		}
+		c.updateActive = true
+		c.mu.Unlock()
+		defer func() {
+			c.mu.Lock()
+			c.updateActive = false
+			c.mu.Unlock()
+		}()
+		return c.onSelfUpdate(false)
+	}
+
+	// Default manual policy: keep the live Chrome CDP session intact and notify once per release.
+	c.mu.Lock()
+	changed := c.availableVersion != remoteVer
+	c.availableVersion = remoteVer
+	shouldNotify := c.notifiedVersion != remoteVer
+	if shouldNotify {
+		c.notifiedVersion = remoteVer
+	}
+	c.mu.Unlock()
+
+	if shouldNotify && c.onUpdateAvailable != nil {
+		c.onUpdateAvailable(remoteVer)
+	} else if changed && c.onRefreshUI != nil {
+		c.onRefreshUI()
+	}
+	return false
 }
 
 func (c *trayCoordinator) dispatchAsyncFallback(stopCtx context.Context, baseCfg contract.Config, task contract.Task, resolvedRecipe *contract.Recipe) {

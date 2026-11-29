@@ -19,7 +19,7 @@ func defaultShowsTrayOnNoArgs() bool {
 	return false
 }
 
-func runPlatformTray(cfgPath string, cdpURL string, interval time.Duration, fallbackGate string, _ bool) error {
+func runPlatformTray(cfgPath string, cdpURL string, interval time.Duration, fallbackGate string, _ string, _ bool) error {
 	if interval <= 0 {
 		interval = 20 * time.Second
 	}

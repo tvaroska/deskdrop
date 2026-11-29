@@ -88,7 +88,7 @@ func printUsage() {
 	fmt.Println(`deskdrop — Zero-dependency desktop & browser declarative extraction CLI
 
 Usage:
-  deskdrop tray         [--interval 20s] [--fallback-gate auto|tray] [--cdp <url>] [--config <path>] [--console]
+  deskdrop tray         [--interval 20s] [--fallback-gate auto|tray] [--update-policy manual|auto] [--cdp <url>] [--config <path>] [--console]
   deskdrop sync         [--interval 0s] [--max-tasks 0] [--fallback-gate auto|tray] [--driver cdp|uia] [--cdp <url>] [--config <path>]
   deskdrop schedule     <install|uninstall|status> [--name DeskDrop] [--fallback-gate tray|auto] [--dry-run]
   deskdrop run          <recipe-file.json|approved-name> [--driver cdp|uia] [--var key=val ...] [--to <agents>] [--dry-run]
@@ -129,12 +129,24 @@ func validateFallbackGate(raw string) (string, error) {
 	return v, nil
 }
 
+func validateUpdatePolicy(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return "manual", nil
+	}
+	if v != "manual" && v != "auto" {
+		return "", fmt.Errorf("invalid --update-policy %q (expected 'manual' or 'auto')", raw)
+	}
+	return v, nil
+}
+
 func cmdTray(args []string) error {
 	fs := flag.NewFlagSet("tray", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "Optional config file path")
 	cdpURL := fs.String("cdp", "", "Explicit CDP ws:// or http:// URL")
 	interval := fs.Duration("interval", 20*time.Second, "Background relay queue poll interval")
 	fallbackGate := fs.String("fallback-gate", "", "Tier-2 fallback gate (auto|tray)")
+	updatePolicy := fs.String("update-policy", "", "Tray update policy (manual|auto)")
 	keepConsole := fs.Bool("console", false, "Keep console window visible on Windows")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -147,7 +159,15 @@ func cmdTray(args []string) error {
 		}
 		gate = g
 	}
-	return runPlatformTray(*cfgPath, *cdpURL, *interval, gate, *keepConsole)
+	policy := ""
+	if *updatePolicy != "" {
+		p, err := validateUpdatePolicy(*updatePolicy)
+		if err != nil {
+			return err
+		}
+		policy = p
+	}
+	return runPlatformTray(*cfgPath, *cdpURL, *interval, gate, policy, *keepConsole)
 }
 
 type kvSlice map[string]string
@@ -452,6 +472,7 @@ func cmdStatus(args []string) error {
 	fmt.Printf("Host Label:        %s (hostname=%s)\n", ws.Host, ws.Hostname)
 	fmt.Printf("Target Driver:     %s\n", drv.Name())
 	fmt.Printf("Fallback Gate:     %s\n", ws.FallbackGate)
+	fmt.Printf("Update Policy:     %s\n", cfg.NormalizedUpdatePolicy())
 	if cfgErr != nil {
 		fmt.Printf("Config Status:     ERROR: %v\n", cfgErr)
 	} else {
@@ -678,6 +699,7 @@ func loadConfig(explicitPath string) (contract.Config, error) {
 	applyEnv(&cfg.ChromeSession, "DESKDROP_CHROME_SESSION", "BROWSER_DROP_CHROME_SESSION")
 	applyEnv(&cfg.RecipesURI, "DESKDROP_RECIPES_URI", "RECIPES_URI")
 	applyEnv(&cfg.FallbackGate, "DESKDROP_FALLBACK_GATE", "")
+	applyEnv(&cfg.UpdatePolicy, "DESKDROP_UPDATE_POLICY", "")
 	applyEnv(&cfg.Driver, "DESKDROP_DRIVER", "")
 	if localTerms := contract.LoadLocalGuardTerms(); len(localTerms) > 0 {
 		cfg.ForbiddenTerms = append(cfg.ForbiddenTerms, localTerms...)

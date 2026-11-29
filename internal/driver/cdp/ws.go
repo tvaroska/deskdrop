@@ -75,19 +75,32 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	}
+	// Interrupt a blocked handshake read immediately on context cancellation (e.g. tray exit during Chrome approval).
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
 
 	if _, err := io.WriteString(conn, handshake); err != nil {
+		stopCancel()
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("websocket upgrade canceled: %w", ctx.Err())
+		}
 		return nil, err
 	}
 
 	br := bufio.NewReaderSize(conn, 64*1024)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
 	if err != nil {
+		stopCancel()
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("websocket upgrade canceled: %w", ctx.Err())
+		}
 		return nil, fmt.Errorf("websocket upgrade failed: %w", err)
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
+		stopCancel()
 		_ = conn.Close()
 		return nil, fmt.Errorf("websocket upgrade returned HTTP %d", resp.StatusCode)
 	}
@@ -95,10 +108,15 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 	h := sha1.Sum([]byte(secKey + wsGUID))
 	wantAccept := base64.StdEncoding.EncodeToString(h[:])
 	if got := resp.Header.Get("Sec-WebSocket-Accept"); got != wantAccept {
+		stopCancel()
 		_ = conn.Close()
 		return nil, fmt.Errorf("invalid Sec-WebSocket-Accept %q", got)
 	}
 
+	if !stopCancel() && ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("websocket upgrade canceled: %w", ctx.Err())
+	}
 	_ = conn.SetDeadline(time.Time{})
 	return &WSConn{conn: conn, br: br}, nil
 }

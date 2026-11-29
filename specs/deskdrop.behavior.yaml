@@ -12,6 +12,7 @@ invariants:
   - "Login, /sorry/, CAPTCHA, and challenge redirects fail closed into AUTH_EXPIRED (paused_auth domain circuit breaker) without automated bypass attempts"
   - "Tier-2 fallback tasks execute at most 3 safe actions (scroll, wait, click) on the allowlisted domain"
   - "RecipePatchProposal write-back to RECIPES_URI requires explicit human approval and verified == true"
+  - "Tray self-updates default to update_policy=manual (notify once per newer server_version and relabel tray menu) so unattended releases never sever an approved Chrome CDP WebSocket"
 
 state_machines:
   task_lifecycle:

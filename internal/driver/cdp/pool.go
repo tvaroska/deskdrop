@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // ErrApprovalLatchActive is returned when a background loop tries to re-dial Chrome 144+'s
@@ -19,6 +20,7 @@ type SessionPool struct {
 	client              *Client
 	wsURL               string
 	activePortAttempted bool
+	connecting          atomic.Bool
 	discoverFn          func(ctx context.Context, cdpURL string, userDataDir string) (string, DiscoverySource, error)
 	connectFn           func(ctx context.Context, wsURL string) (*Client, error)
 }
@@ -67,6 +69,8 @@ func (p *SessionPool) Acquire(ctx context.Context, cdpURL string, userDataDir st
 	}
 	p.client = nil
 	p.wsURL = ""
+	p.connecting.Store(true)
+	defer p.connecting.Store(false)
 
 	disc := p.discoverFn
 	if disc == nil {
@@ -111,6 +115,9 @@ func isDialError(err error) bool {
 // ProbeQuiet checks whether a persistent CDP connection is active or whether dedicated port :9222 is up,
 // without dialing DevToolsActivePort unprompted.
 func (p *SessionPool) ProbeQuiet(ctx context.Context, cdpURL string) (connected bool, label string) {
+	if p.connecting.Load() {
+		return false, "Connecting to Chrome..."
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 

@@ -208,7 +208,7 @@ func confirmFallbackPlanWithTimeout(ctx context.Context, timeout time.Duration, 
 	}, plan)
 }
 
-func runPlatformTray(cfgPath string, cdpURL string, interval time.Duration, fallbackGate string, keepConsole bool) error {
+func runPlatformTray(cfgPath string, cdpURL string, interval time.Duration, fallbackGate string, updatePolicy string, keepConsole bool) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -232,7 +232,7 @@ func runPlatformTray(cfgPath string, cdpURL string, interval time.Duration, fall
 	pool := cdp.NewSessionPool()
 	defer pool.Close()
 
-	coord := newTrayCoordinator(cfgPath, cdpURL, interval, gate, initSel, pool)
+	coord := newTrayCoordinator(cfgPath, cdpURL, interval, gate, updatePolicy, initSel, pool)
 	app := &trayApp{
 		coord: coord,
 	}
@@ -245,6 +245,13 @@ func runPlatformTray(cfgPath string, cdpURL string, interval time.Duration, fall
 	coord.onRefreshStatus = app.refreshStatus
 	coord.onSelectProfile = app.doStartChromeProfile
 	coord.onSelfUpdate = app.doSelfUpdate
+	coord.onUpdateAvailable = func(remoteVer string) {
+		app.updateTrayIcon(
+			"DeskDrop Update Available",
+			fmt.Sprintf("%s is ready — open the DeskDrop tray menu and click Update DeskDrop when you are at the PC (Chrome will ask to re-allow connection).", remoteVer),
+			niifInfo,
+		)
+	}
 	activeTray = app
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
@@ -347,11 +354,7 @@ func (a *trayApp) currentIcon() uintptr {
 
 func (a *trayApp) currentTooltip() string {
 	bStat, lAct, _, gate, _, _ := a.coord.snapshotState()
-	tip := fmt.Sprintf("DeskDrop %s [%s]\n%s\n%s", version, gate, bStat, lAct)
-	if len(tip) > 120 {
-		tip = tip[:120]
-	}
-	return tip
+	return formatTrayTooltip(version, a.coord.availableUpdate(), gate, bStat, lAct)
 }
 
 func (a *trayApp) addTrayIcon() {
@@ -442,7 +445,7 @@ func (a *trayApp) showPopupMenu() {
 	appendMenuText(hMenu, flags, menuIDConnectChrome, "Connect to Open Chrome")
 	appendMenuText(hMenu, flags, menuIDSyncNow, "Sync Queue Now")
 	appendMenuText(hMenu, flags, menuIDToggleGate, fmt.Sprintf("Fallback Gate: %s (Toggle)", strings.ToUpper(gate)))
-	appendMenuText(hMenu, updateFlags, menuIDUpdate, "Update DeskDrop")
+	appendMenuText(hMenu, updateFlags, menuIDUpdate, formatTrayUpdateMenuLabel(a.coord.availableUpdate()))
 	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
 	appendMenuText(hMenu, mfString, menuIDQuit, "Exit")
 
@@ -473,7 +476,10 @@ func appendMenuText(hMenu uintptr, flags uint32, id uintptr, label string) {
 	procAppendMenuW.Call(hMenu, uintptr(flags), id, uintptr(unsafe.Pointer(ptr)))
 }
 
-func (a *trayApp) tryConnectOnce(notifyOnSuccess bool) {
+func (a *trayApp) tryConnectOnce(parentCtx context.Context, notifyOnSuccess bool) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	cfg, _ := loadConfig(a.coord.cfgPath)
 	if a.coord.cdpURL != "" {
 		cfg.CDPURL = a.coord.cdpURL
@@ -486,11 +492,14 @@ func (a *trayApp) tryConnectOnce(notifyOnSuccess bool) {
 		}
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, defaultTrayConnectTimeout)
 	defer cancel()
 
 	c, err := a.coord.pool.Acquire(ctx, cfg.CDPURL, cfg.UserDataDir)
 	if err != nil {
+		if parentCtx.Err() != nil {
+			return
+		}
 		a.refreshStatus()
 		if notifyOnSuccess {
 			a.coord.setBusy(false, "Connect failed: "+err.Error())
@@ -563,7 +572,7 @@ func (a *trayApp) sendBackgroundHeartbeat(cfg contract.Config) {
 	_ = svcClient.ReportWorkerStatus(ctx, ws)
 }
 
-func (a *trayApp) doStartChromeProfile(prof cdp.BrowserProfile) {
+func (a *trayApp) doStartChromeProfile(parentCtx context.Context, prof cdp.BrowserProfile) {
 	a.coord.mu.Lock()
 	a.coord.selectedProfile = prof.DirName
 	a.coord.mu.Unlock()
@@ -578,10 +587,19 @@ func (a *trayApp) doStartChromeProfile(prof cdp.BrowserProfile) {
 		a.coord.setBusy(false, "Start Chrome failed: "+err.Error())
 		return
 	}
-	time.Sleep(1200 * time.Millisecond)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	select {
+	case <-parentCtx.Done():
+		return
+	case <-time.After(1200 * time.Millisecond):
+	}
 	a.coord.pool.ResetApprovalLatch()
-	a.tryConnectOnce(false)
-	a.coord.setBusy(false, fmt.Sprintf("Session: %s", prof.DisplayName))
+	a.tryConnectOnce(parentCtx, false)
+	if parentCtx.Err() == nil {
+		a.coord.setBusy(false, fmt.Sprintf("Session: %s", prof.DisplayName))
+	}
 }
 
 func (a *trayApp) doSelfUpdate(manual bool) bool {
@@ -616,7 +634,7 @@ func (a *trayApp) doSelfUpdate(manual bool) bool {
 		a.updateTrayIcon("DeskDrop Update Restart Failed", serr.Error(), niifError)
 		return false
 	}
-	a.updateTrayIcon("DeskDrop Updated", fmt.Sprintf("Updated to %s — restarting...", newVer), niifInfo)
+	a.updateTrayIcon("DeskDrop Updated", fmt.Sprintf("Updated to %s — restarting (click Allow in Chrome if prompted)...", newVer), niifInfo)
 	time.Sleep(300 * time.Millisecond)
 	procPostMessageW.Call(a.hwnd, wmDestroy, 0, 0)
 	return true

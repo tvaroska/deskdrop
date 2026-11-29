@@ -12,7 +12,7 @@
 ## 3. Privacy-Scrubbed Exception Diagnostics & Stateless Tabs
 - Happy-path runs capture `0` screenshots, `0` HTML dumps, `0` `AXTree` dumps, and consume `$0` LLM tokens.
 - On failure, `<script>`, `<style>`, `<svg>`, `<noscript>`, `<input value=...>`, and `<textarea>` contents are scrubbed from `dom.html`, password and editable input values (`password`, `edit`, `textbox`, `searchbox`, `combobox`, `spinbutton`) in `AXNode`/`axtree.txt` are redacted to `[REDACTED]`, `contract.EnforceAirGap` runs on both client and server (`HTTP 422`), and every scratch tab closes immediately.
-- Passive background tray probes (`SessionPool.ProbeQuiet`) must never re-dial Chrome 144+ `DevToolsActivePort` without an explicit user reconnect (single-attempt approval latch), and Windows logon registration (`deskdrop schedule`) uses non-Admin `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` via `reg.exe` (`0` shell interpolation).
+- Passive background tray probes (`SessionPool.ProbeQuiet`) must never re-dial Chrome 144+ `DevToolsActivePort` without an explicit user reconnect (single-attempt approval latch), tray self-updates default to manual-only (`update_policy=manual`: notify once per release, never kill a live Chrome CDP session unattended), and Windows logon registration (`deskdrop schedule`) uses non-Admin `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` via `reg.exe` (`0` shell interpolation).
 
 ## 4. Bounded Exception Healing, Anti-Bot Fail-Closed & Human Approval Gate
 - `adk-go` runs strictly on `SELECTOR_DRIFT` when `allow_computer_use_fallback` is `true`. Login, `/sorry/`, CAPTCHA, and challenge redirects fail closed immediately into the `AUTH_EXPIRED` domain circuit breaker (never attempting CAPTCHA bypass).

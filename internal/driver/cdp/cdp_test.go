@@ -1627,3 +1627,93 @@ console.log(JSON.stringify({
 		t.Fatalf("surrogate code-point slice = (%q, %q), want ('😀😀', '🚀')", got.EmojiSlice, got.RocketField)
 	}
 }
+
+func TestDialWSContextCancelAndPoolProbeWhileConnecting(t *testing.T) {
+	// 1. DialWS must unblock immediately on ctx cancellation while Chrome waits on an interactive approval prompt.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, aerr := ln.Accept()
+		if aerr == nil {
+			accepted <- conn
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	dialErrCh := make(chan error, 1)
+	go func() {
+		_, derr := DialWS(ctx, "ws://"+ln.Addr().String()+"/devtools/browser")
+		dialErrCh <- derr
+	}()
+
+	srvConn := <-accepted
+	defer srvConn.Close()
+	// Wait until the client has sent its HTTP Upgrade request and is blocked awaiting Chrome's 101 response.
+	_ = srvConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, rerr := bufio.NewReader(srvConn).ReadString('\n'); rerr != nil {
+		cancel()
+		t.Fatalf("failed reading upgrade request line: %v", rerr)
+	}
+
+	start := time.Now()
+	cancel()
+	select {
+	case derr := <-dialErrCh:
+		if derr == nil || !errors.Is(derr, context.Canceled) {
+			t.Fatalf("DialWS after cancel = %v, want context.Canceled", derr)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("DialWS took %s after cancel, expected immediate abort", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DialWS hung after context cancellation")
+	}
+
+	// 2. SessionPool.ProbeQuiet must return immediately with "Connecting to Chrome..." while Acquire is in flight.
+	enteredConnect := make(chan struct{})
+	releaseConnect := make(chan struct{})
+	pool := NewSessionPool()
+	pool.discoverFn = func(_ context.Context, _ string, _ string) (string, DiscoverySource, error) {
+		return "ws://127.0.0.1:9222/devtools/browser", SourceActivePort, nil
+	}
+	pool.connectFn = func(_ context.Context, _ string) (*Client, error) {
+		close(enteredConnect)
+		<-releaseConnect
+		return nil, context.Canceled
+	}
+
+	acqDone := make(chan struct{})
+	go func() {
+		defer close(acqDone)
+		_, _ = pool.Acquire(context.Background(), "", "")
+	}()
+	<-enteredConnect
+
+	probeDone := make(chan string, 1)
+	go func() {
+		conn, label := pool.ProbeQuiet(context.Background(), "")
+		if conn {
+			probeDone <- "UNEXPECTED_CONNECTED"
+			return
+		}
+		probeDone <- label
+	}()
+
+	select {
+	case label := <-probeDone:
+		if label != "Connecting to Chrome..." {
+			t.Fatalf("ProbeQuiet while connecting = %q, want %q", label, "Connecting to Chrome...")
+		}
+	case <-time.After(time.Second):
+		close(releaseConnect)
+		t.Fatal("ProbeQuiet blocked on pool.mu while Acquire was waiting for Chrome approval")
+	}
+
+	close(releaseConnect)
+	<-acqDone
+}
