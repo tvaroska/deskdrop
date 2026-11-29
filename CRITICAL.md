@@ -2,7 +2,7 @@
 
 ## 1. Zero-External-Dependency Desktop Binary & Zero Postgres
 - `cmd/deskdrop` must link strictly Go standard library packages (`0` external Go modules, `CGO_ENABLED=0`, verified in `hygiene_test.go`) across both the Browser CDP (`internal/driver/cdp/`) and Windows UI Automation (`internal/driver/uia/`) adapters.
-- The relay uses an atomic JSON `FileStore` (`/data/state.json`), never PostgreSQL or `github.com/lib/pq`.
+- The relay uses an atomic JSON `FileStore` (`/data/state.json`) or optimistic-concurrency `GCSStore` (`STORE_BACKEND=gcs`, `ifGenerationMatch`), never PostgreSQL or `github.com/lib/pq`.
 
 ## 2. Declarative Extraction Only & Approved Use-Cases (`RECIPES_URI`)
 - `eval_js` is retired completely (`contract.ParseJSONStrict` hard-rejects unknown fields). All extraction uses declarative `selectors`, `fields` (`FieldRule`), `items` (`ItemRule`), and bounded `pagination` (`PaginationRule` `mode: "click" | "scroll"`, `1..20` pages on the same allowlisted domain) evaluated identically across browser JS (`internal/driver/cdp`), pure Go HTML (`internal/verify`), and serialized `AXNode`/`UIA` semantic trees (`internal/contract/semantic_eval.go` + `internal/verify`).

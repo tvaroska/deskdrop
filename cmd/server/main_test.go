@@ -85,6 +85,44 @@ func TestBuildServerRuntimeValidationAndWiring(t *testing.T) {
 		t.Fatalf("missing GCS_BUCKET err = %v, want GCS_BUCKET error", err)
 	}
 
+	// 4b. STORE_BACKEND=gcs without GCS_BUCKET fails closed.
+	if _, err := buildServerRuntime(mapGetenv(map[string]string{
+		"STORE_BACKEND":   "gcs",
+		"STORAGE_BACKEND": "memory",
+		"ADMIN_TOKEN":     "tok",
+	}), nil); err == nil || !strings.Contains(err.Error(), "GCS_BUCKET") {
+		t.Fatalf("missing GCS_BUCKET for STORE_BACKEND=gcs err = %v, want GCS_BUCKET error", err)
+	}
+
+	// 4c. STORE_BACKEND=gcs against fake GCS server wires cleanly.
+	fakeGCS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("X-Goog-Generation", "1")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"generation":"1"}`))
+	}))
+	defer fakeGCS.Close()
+	rtGCSStore, err := buildServerRuntime(mapGetenv(map[string]string{
+		"STORE_BACKEND":    "gcs",
+		"STORAGE_BACKEND":  "gcs",
+		"GCS_BUCKET":       "example-bucket",
+		"GCS_PREFIX":       "desktop",
+		"GCS_BASE_URL":     fakeGCS.URL,
+		"GCS_ACCESS_TOKEN": "test-tok",
+		"HEALER_ENABLED":   "false",
+		"ADMIN_TOKEN":      "tok",
+	}), nil)
+	if err != nil {
+		t.Fatalf("GCS store runtime build failed: %v", err)
+	}
+	defer rtGCSStore.Close()
+	if rtGCSStore.storeBackend != "gcs" || rtGCSStore.blobBackend != "gcs" {
+		t.Fatalf("unexpected GCS store runtime: store=%s blob=%s", rtGCSStore.storeBackend, rtGCSStore.blobBackend)
+	}
+
 	// 5. GCS backend + default WriteTimeout (180s) succeeds.
 	rtGCS, err := buildServerRuntime(mapGetenv(map[string]string{
 		"STORE_BACKEND":   "memory",

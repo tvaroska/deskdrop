@@ -73,8 +73,28 @@ func buildServerRuntime(getenv func(string) string, loadLocalTerms func() []stri
 		if err != nil {
 			return nil, fmt.Errorf("open file store (%s) failed: %w", stateFile, err)
 		}
+	case "gcs":
+		bucket := strings.TrimSpace(getenv("GCS_BUCKET"))
+		if bucket == "" {
+			return nil, errors.New("GCS_BUCKET is required when STORE_BACKEND=gcs")
+		}
+		prefix := strings.Trim(getOrDefault("GCS_PREFIX", "desktop"), "/")
+		stateObj := strings.TrimSpace(getenv("GCS_STATE_OBJECT"))
+		if stateObj == "" {
+			stateObj = prefix + "/state.json"
+		}
+		gs := server.NewGCSStore(bucket, stateObj)
+		gs.BaseURL = strings.TrimSpace(getenv("GCS_BASE_URL"))
+		gs.AccessToken = strings.TrimSpace(getenv("GCS_ACCESS_TOKEN"))
+		pingCtx, pingCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		pingErr := gs.Ping(pingCtx)
+		pingCancel()
+		if pingErr != nil {
+			return nil, fmt.Errorf("open gcs store (gs://%s/%s) failed: %w", bucket, stateObj, pingErr)
+		}
+		store = gs
 	default:
-		return nil, fmt.Errorf("unsupported STORE_BACKEND=%q (expected file or memory)", storeBackend)
+		return nil, fmt.Errorf("unsupported STORE_BACKEND=%q (expected file, gcs, or memory)", storeBackend)
 	}
 
 	var blobs server.BlobStore
@@ -90,7 +110,10 @@ func buildServerRuntime(getenv func(string) string, loadLocalTerms func() []stri
 			return nil, errors.New("GCS_BUCKET is required when STORAGE_BACKEND=gcs")
 		}
 		prefix := getOrDefault("GCS_PREFIX", "desktop")
-		blobs = server.NewGCSBlobStore(bucket, prefix)
+		gb := server.NewGCSBlobStore(bucket, prefix)
+		gb.BaseURL = strings.TrimSpace(getenv("GCS_BASE_URL"))
+		gb.AccessToken = strings.TrimSpace(getenv("GCS_ACCESS_TOKEN"))
+		blobs = gb
 	default:
 		_ = store.Close()
 		return nil, fmt.Errorf("unsupported STORAGE_BACKEND=%q (expected gcs, local, or memory)", blobBackend)

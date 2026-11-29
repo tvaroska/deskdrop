@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -132,18 +131,20 @@ func (d *DirBlobStore) Get(_ context.Context, key string) ([]byte, error) {
 	return b, err
 }
 
-// GCSBlobStore uploads and downloads objects via GCS JSON API using GKE Workload Identity
-// metadata tokens (zero external GCS SDK dependencies).
+// GCSBlobStore uploads and downloads objects via GCS JSON API using GCPTokenSource
+// (GKE Workload Identity metadata tokens or off-GCP Workload Identity Federation,
+// zero external GCS SDK dependencies).
 type GCSBlobStore struct {
-	Bucket     string
-	Prefix     string
-	BaseURL    string
-	TokenURL   string
-	HTTPClient *http.Client
+	Bucket          string
+	Prefix          string
+	BaseURL         string
+	TokenURL        string
+	CredentialsFile string
+	AccessToken     string
+	HTTPClient      *http.Client
 
-	mu          sync.Mutex
-	cachedToken string
-	tokenExpiry time.Time
+	tokenOnce sync.Once
+	tokens    GCPTokenSource
 }
 
 func NewGCSBlobStore(bucket, prefix string) *GCSBlobStore {
@@ -159,13 +160,6 @@ func (g *GCSBlobStore) baseURL() string {
 		return s
 	}
 	return "https://storage.googleapis.com"
-}
-
-func (g *GCSBlobStore) tokenURL() string {
-	if s := strings.TrimSpace(g.TokenURL); s != "" {
-		return s
-	}
-	return "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 }
 
 func (g *GCSBlobStore) httpClient() *http.Client {
@@ -251,48 +245,16 @@ func (g *GCSBlobStore) Get(ctx context.Context, key string) ([]byte, error) {
 }
 
 func (g *GCSBlobStore) accessToken(ctx context.Context) (string, error) {
-	if envTok := os.Getenv("GCS_ACCESS_TOKEN"); envTok != "" {
-		return envTok, nil
-	}
-	g.mu.Lock()
-	if g.cachedToken != "" && time.Now().Add(60*time.Second).Before(g.tokenExpiry) {
-		tok := g.cachedToken
-		g.mu.Unlock()
+	g.tokenOnce.Do(func() {
+		g.tokens = GCPTokenSource{
+			AccessToken:     g.AccessToken,
+			CredentialsFile: g.CredentialsFile,
+			TokenURL:        g.TokenURL,
+			HTTPClient:      g.httpClient(),
+		}
+	})
+	if tok := strings.TrimSpace(g.AccessToken); tok != "" {
 		return tok, nil
 	}
-	g.mu.Unlock()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.tokenURL(), nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Metadata-Flavor", "Google")
-	resp, err := g.httpClient().Do(req)
-	if err != nil {
-		return "", fmt.Errorf("metadata token fetch failed: %w", err)
-	}
-	defer resp.Body.Close()
-	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 16384))
-	if readErr != nil {
-		return "", fmt.Errorf("read metadata token response: %w", readErr)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("metadata server HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
-	var parsed struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int    `json:"expires_in"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return "", fmt.Errorf("invalid metadata token payload: %w", err)
-	}
-	if strings.TrimSpace(parsed.AccessToken) == "" {
-		return "", errors.New("metadata token payload missing access_token")
-	}
-	expiry := time.Now().Add(time.Duration(parsed.ExpiresIn) * time.Second)
-	g.mu.Lock()
-	g.cachedToken = parsed.AccessToken
-	g.tokenExpiry = expiry
-	g.mu.Unlock()
-	return parsed.AccessToken, nil
+	return g.tokens.Token(ctx)
 }

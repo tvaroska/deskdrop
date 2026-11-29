@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -260,5 +261,83 @@ func TestGCSBlobStoreHTTPParityTokenCacheAndErrorFormatting(t *testing.T) {
 	}
 	if tokenHits.Load() != beforeHits {
 		t.Fatal("GCS_ACCESS_TOKEN override should not hit metadata server")
+	}
+}
+
+func TestGCSBlobStoreSupportsWIFExternalAccount(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("GCS_ACCESS_TOKEN", "")
+
+	var sawWIFToken atomic.Bool
+	stsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/token":
+			_, _ = w.Write([]byte(`{"access_token":"sts-federated-tok","expires_in":3600}`))
+		case "/impersonate":
+			if r.Header.Get("Authorization") != "Bearer sts-federated-tok" {
+				http.Error(w, "bad sts auth", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"accessToken":"wif-blob-tok","expireTime":"2099-01-01T00:00:00Z"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer stsSrv.Close()
+
+	var uploaded []byte
+	gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer wif-blob-tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		sawWIFToken.Store(true)
+		if r.Method == http.MethodPost {
+			uploaded, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"name":"desktop/diagnostics/wif.zip"}`))
+			return
+		}
+		_, _ = w.Write(uploaded)
+	}))
+	defer gcsSrv.Close()
+
+	dir := t.TempDir()
+	subjectFile := filepath.Join(dir, "k8s-sa-token")
+	if err := os.WriteFile(subjectFile, []byte("eyJhbGciOiJSUzI1NiJ9.payload.sig"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	credCfg, err := json.Marshal(map[string]any{
+		"type":                              "external_account",
+		"audience":                          "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/k3s/providers/oidc",
+		"subject_token_type":                "urn:ietf:params:oauth:token-type:jwt",
+		"token_url":                         stsSrv.URL + "/v1/token",
+		"service_account_impersonation_url": stsSrv.URL + "/impersonate",
+		"credential_source": map[string]any{
+			"file": subjectFile,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credFile := filepath.Join(dir, "wif.json")
+	if err := os.WriteFile(credFile, credCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewGCSBlobStore("test-bucket", "desktop")
+	store.BaseURL = gcsSrv.URL
+	store.CredentialsFile = credFile
+	store.HTTPClient = gcsSrv.Client()
+
+	if err := store.Put(ctx, "diagnostics/wif.zip", "application/zip", []byte("wif-zip-bytes")); err != nil {
+		t.Fatalf("GCSBlobStore WIF Put failed: %v", err)
+	}
+	got, err := store.Get(ctx, "diagnostics/wif.zip")
+	if err != nil || string(got) != "wif-zip-bytes" {
+		t.Fatalf("GCSBlobStore WIF Get = (%q, %v), want (wif-zip-bytes, nil)", string(got), err)
+	}
+	if !sawWIFToken.Load() {
+		t.Fatal("expected GCSBlobStore to authenticate with WIF impersonated token")
 	}
 }
