@@ -21,7 +21,7 @@ import (
 	"github.com/tvaroska/deskdrop/internal/driver/uia"
 )
 
-var version = "v1.6.0"
+var version = "v1.6.1"
 
 func main() {
 	unblockExecutableOnWindows()

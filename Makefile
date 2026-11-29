@@ -1,4 +1,4 @@
-VERSION ?= v1.6.0
+VERSION ?= v1.6.1
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: test vet build clean
