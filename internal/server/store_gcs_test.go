@@ -379,3 +379,207 @@ func TestGCSStoreWorkerHeartbeatRefreshAndErrorPaths(t *testing.T) {
 		t.Fatalf("expected error for empty bucket/object, got %v", err)
 	}
 }
+
+func TestGCSStoreRetriesHTTP429WithRetryAfterAndTransient5xx(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("put_429_with_retry_after_and_503_recover", func(t *testing.T) {
+		var putAttempts atomic.Int64
+		var getAttempts atomic.Int64
+		var stateMu sync.Mutex
+		var stored []byte
+		var gen int64
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer tok" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			switch r.Method {
+			case http.MethodGet:
+				if getAttempts.Add(1) == 1 {
+					http.Error(w, "transient get 503", http.StatusServiceUnavailable)
+					return
+				}
+				stateMu.Lock()
+				data := append([]byte(nil), stored...)
+				g := gen
+				stateMu.Unlock()
+				if len(data) == 0 {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("X-Goog-Generation", strconv.FormatInt(g, 10))
+				w.Header().Set("ETag", fmt.Sprintf(`"gen-%d"`, g))
+				_, _ = w.Write(data)
+			case http.MethodPost:
+				n := putAttempts.Add(1)
+				if n == 1 {
+					w.Header().Set("Retry-After", "0")
+					http.Error(w, `{"error":{"code":429,"message":"rateLimitExceeded"}}`, http.StatusTooManyRequests)
+					return
+				}
+				if n == 2 {
+					http.Error(w, "transient put 503", http.StatusServiceUnavailable)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				stateMu.Lock()
+				stored = body
+				gen++
+				g := gen
+				stateMu.Unlock()
+				w.Header().Set("X-Goog-Generation", strconv.FormatInt(g, 10))
+				w.Header().Set("ETag", fmt.Sprintf(`"gen-%d"`, g))
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprintf(w, `{"generation":"%d","etag":"\"gen-%d\""}`, g, g)
+			}
+		}))
+		defer srv.Close()
+
+		gs := NewGCSStore("example-bucket", "desktop/state.json")
+		gs.BaseURL = srv.URL
+		gs.AccessToken = "tok"
+		gs.RetryBaseDelay = time.Millisecond
+		gs.RateLimitRetryBaseDelay = 2 * time.Millisecond
+		gs.TransientRetryBaseDelay = 2 * time.Millisecond
+
+		msg, created, err := gs.PostMessage(ctx, contract.PostMessageRequest{
+			From:  "agent-a",
+			To:    []string{"agent-b"},
+			Topic: "ops",
+			Body:  "retry-429-ok",
+		}, "idemp-429-1")
+		if err != nil || !created {
+			t.Fatalf("PostMessage failed after transient 503/429: created=%v err=%v", created, err)
+		}
+		if putAttempts.Load() != 3 {
+			t.Fatalf("expected 3 put attempts (429, 503, 200), got %d", putAttempts.Load())
+		}
+		if getAttempts.Load() < 2 {
+			t.Fatalf("expected get retry after initial 503, got %d", getAttempts.Load())
+		}
+		if _, err := gs.AckMessage(ctx, msg.ShortID, contract.AckMessageRequest{From: "agent-b", Status: "done"}); err != nil {
+			t.Fatalf("AckMessage after recovery failed: %v", err)
+		}
+	})
+
+	t.Run("non_retryable_403_fails_immediately", func(t *testing.T) {
+		var putAttempts atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				http.NotFound(w, r)
+				return
+			}
+			putAttempts.Add(1)
+			http.Error(w, "forbidden", http.StatusForbidden)
+		}))
+		defer srv.Close()
+
+		gs := NewGCSStore("example-bucket", "desktop/state.json")
+		gs.BaseURL = srv.URL
+		gs.AccessToken = "tok"
+		gs.RateLimitRetryBaseDelay = time.Millisecond
+		gs.TransientRetryBaseDelay = time.Millisecond
+
+		if _, _, err := gs.PostMessage(ctx, contract.PostMessageRequest{From: "a", Body: "x"}, ""); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+			t.Fatalf("expected HTTP 403 error, got %v", err)
+		}
+		if putAttempts.Load() != 1 {
+			t.Fatalf("expected 1 put attempt on non-retryable 403, got %d", putAttempts.Load())
+		}
+	})
+
+	t.Run("429_respects_context_cancellation_and_retry_after", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "rateLimitExceeded", http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+
+		gs := NewGCSStore("example-bucket", "desktop/state.json")
+		gs.BaseURL = srv.URL
+		gs.AccessToken = "tok"
+		gs.RateLimitRetryBaseDelay = time.Millisecond
+
+		shortCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, _, err := gs.PostMessage(shortCtx, contract.PostMessageRequest{From: "a", Body: "x"}, "")
+		elapsed := time.Since(start)
+		if err == nil || !strings.Contains(err.Error(), "deadline exceeded") {
+			t.Fatalf("expected context deadline exceeded during Retry-After backoff, got %v", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("expected prompt cancellation, took %v", elapsed)
+		}
+	})
+
+	t.Run("ping_recovers_single_transient_503", func(t *testing.T) {
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if hits.Add(1) == 1 {
+				http.Error(w, "transient 503", http.StatusServiceUnavailable)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		gs := NewGCSStore("example-bucket", "desktop/state.json")
+		gs.BaseURL = srv.URL
+		gs.AccessToken = "tok"
+		gs.TransientRetryBaseDelay = time.Millisecond
+
+		if err := gs.Ping(ctx); err != nil {
+			t.Fatalf("expected Ping to recover from single transient 503, got %v", err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("expected 2 Ping attempts, got %d", hits.Load())
+		}
+	})
+}
+
+func TestHandleHealthzCachesShortTTLAndFailsClosedAfterExpiry(t *testing.T) {
+	fx := newFakeGCSStateServer(t, "hz-tok")
+	gs := NewGCSStore("example-bucket", "desktop/state.json")
+	gs.BaseURL = fx.srv.URL
+	gs.AccessToken = "hz-tok"
+	gs.TransientRetryBaseDelay = time.Millisecond
+
+	svc := NewService(ServerConfig{
+		Version:        "v1.6.2",
+		HealthCacheTTL: 40 * time.Millisecond,
+	}, gs, nil, nil, nil)
+	defer svc.Close()
+
+	rr1 := httptest.NewRecorder()
+	svc.ServeHTTP(rr1, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rr1.Code != http.StatusOK {
+		t.Fatalf("first /healthz = %d, want 200 (%s)", rr1.Code, rr1.Body.String())
+	}
+	getsAfterFirst := fx.getCount.Load()
+
+	// Second probe inside HealthCacheTTL reuses cached health without another GCS round-trip.
+	rr2 := httptest.NewRecorder()
+	svc.ServeHTTP(rr2, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("cached /healthz = %d, want 200", rr2.Code)
+	}
+	if fx.getCount.Load() != getsAfterFirst {
+		t.Fatalf("expected cached /healthz to skip GCS GET (%d -> %d)", getsAfterFirst, fx.getCount.Load())
+	}
+
+	// Once TTL expires, persistent GCS failure fails closed with 503 STORE_UNAVAILABLE.
+	time.Sleep(50 * time.Millisecond)
+	fx.forceStatus.Store(http.StatusInternalServerError)
+	rr3 := httptest.NewRecorder()
+	svc.ServeHTTP(rr3, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rr3.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expired /healthz on GCS 500 = %d, want 503 (%s)", rr3.Code, rr3.Body.String())
+	}
+}

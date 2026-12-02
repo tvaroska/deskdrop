@@ -29,6 +29,7 @@ const (
 	defaultHealerTimeout     = 120 * time.Second
 	defaultHealerQueueSize   = 32
 	defaultHealerConcurrency = 2
+	defaultHealthCacheTTL    = 5 * time.Second
 	maxRememberedHealKeys    = 512
 )
 
@@ -46,6 +47,7 @@ type ServerConfig struct {
 	HealerTimeout      time.Duration
 	HealerQueueSize    int
 	HealerConcurrency  int
+	HealthCacheTTL     time.Duration
 }
 
 // Service implements HTTP handlers for both /v1/* and /desktop/v1/* (wire-compatible cutover).
@@ -57,6 +59,9 @@ type Service struct {
 	healer     ExceptionHealer
 	httpClient *http.Client
 	mux        *http.ServeMux
+
+	healthMu     sync.Mutex
+	lastHealthOK time.Time
 
 	bgCtx           context.Context
 	bgCancel        context.CancelFunc
@@ -87,6 +92,9 @@ func NewService(cfg ServerConfig, store Store, blobs BlobStore, catalog recipes.
 	}
 	if cfg.HealerConcurrency <= 0 {
 		cfg.HealerConcurrency = defaultHealerConcurrency
+	}
+	if cfg.HealthCacheTTL == 0 {
+		cfg.HealthCacheTTL = defaultHealthCacheTTL
 	}
 	if blobs == nil {
 		blobs = NewMemoryBlobStore()
@@ -294,11 +302,29 @@ func matchToken(provided, expected string) bool {
 }
 
 func (s *Service) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if ttl := s.cfg.HealthCacheTTL; ttl > 0 {
+		s.healthMu.Lock()
+		fresh := !s.lastHealthOK.IsZero() && time.Since(s.lastHealthOK) < ttl
+		s.healthMu.Unlock()
+		if fresh {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      true,
+				"service": "deskdrop",
+				"version": s.cfg.Version,
+			})
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 	if err := s.store.Ping(ctx); err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "STORE_UNAVAILABLE", err.Error(), nil)
 		return
+	}
+	if s.cfg.HealthCacheTTL > 0 {
+		s.healthMu.Lock()
+		s.lastHealthOK = time.Now()
+		s.healthMu.Unlock()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,

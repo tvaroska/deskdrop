@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,25 +22,105 @@ const (
 	maxGCSStateBytes             = 16 * 1024 * 1024
 	defaultGCSMaxRetries         = 8
 	defaultGCSRetryBaseDelay     = 15 * time.Millisecond
+	defaultGCSRateLimitBaseDelay = 500 * time.Millisecond
+	defaultGCSTransientBaseDelay = 100 * time.Millisecond
+	maxGCSRetryAfter             = 5 * time.Second
 	defaultWorkerHeartbeatTTLMax = 30 * time.Second
 )
 
 var errGCSPreconditionFailed = errors.New("gcs state generation conflict")
 
+type gcsHTTPError struct {
+	Op         string
+	StatusCode int
+	RetryAfter time.Duration
+	Body       string
+}
+
+func (e *gcsHTTPError) Error() string {
+	return fmt.Sprintf("gcs state %s HTTP %d: %s", e.Op, e.StatusCode, e.Body)
+}
+
+func (e *gcsHTTPError) isRetryable() bool {
+	switch e.StatusCode {
+	case http.StatusTooManyRequests,
+		http.StatusRequestTimeout,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseRetryAfter(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxGCSRetryAfter {
+			return maxGCSRetryAfter
+		}
+		return d
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxGCSRetryAfter {
+			return maxGCSRetryAfter
+		}
+		return d
+	}
+	return 0
+}
+
+func isRetryableGCSErr(err error) bool {
+	if errors.Is(err, errGCSPreconditionFailed) {
+		return true
+	}
+	var httpErr *gcsHTTPError
+	return errors.As(err, &httpErr) && httpErr.isRetryable()
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // GCSStore persists control-plane state in a single Google Cloud Storage JSON
 // object using ETag conditional reads (If-None-Match) and ifGenerationMatch
 // optimistic concurrency so stateless multi-replica pods run zero-downtime HA.
 type GCSStore struct {
-	Bucket                 string
-	Object                 string
-	BaseURL                string
-	TokenURL               string
-	CredentialsFile        string
-	AccessToken            string
-	HTTPClient             *http.Client
-	MaxRetries             int
-	RetryBaseDelay         time.Duration
-	WorkerHeartbeatRefresh time.Duration
+	Bucket                  string
+	Object                  string
+	BaseURL                 string
+	TokenURL                string
+	CredentialsFile         string
+	AccessToken             string
+	HTTPClient              *http.Client
+	MaxRetries              int
+	RetryBaseDelay          time.Duration
+	RateLimitRetryBaseDelay time.Duration
+	TransientRetryBaseDelay time.Duration
+	WorkerHeartbeatRefresh  time.Duration
 
 	tokenOnce sync.Once
 	tokens    GCPTokenSource
@@ -56,12 +137,14 @@ var _ Store = (*GCSStore)(nil)
 // NewGCSStore builds an uninitialized GCSStore targeting gs://<bucket>/<object>.
 func NewGCSStore(bucket, object string) *GCSStore {
 	return &GCSStore{
-		Bucket:                 strings.TrimSpace(bucket),
-		Object:                 strings.TrimLeft(strings.TrimSpace(object), "/"),
-		HTTPClient:             &http.Client{Timeout: 20 * time.Second},
-		MaxRetries:             defaultGCSMaxRetries,
-		RetryBaseDelay:         defaultGCSRetryBaseDelay,
-		WorkerHeartbeatRefresh: defaultWorkerHeartbeatTTLMax,
+		Bucket:                  strings.TrimSpace(bucket),
+		Object:                  strings.TrimLeft(strings.TrimSpace(object), "/"),
+		HTTPClient:              &http.Client{Timeout: 20 * time.Second},
+		MaxRetries:              defaultGCSMaxRetries,
+		RetryBaseDelay:          defaultGCSRetryBaseDelay,
+		RateLimitRetryBaseDelay: defaultGCSRateLimitBaseDelay,
+		TransientRetryBaseDelay: defaultGCSTransientBaseDelay,
+		WorkerHeartbeatRefresh:  defaultWorkerHeartbeatTTLMax,
 	}
 }
 
@@ -104,6 +187,53 @@ func (g *GCSStore) retryBaseDelay() time.Duration {
 		return g.RetryBaseDelay
 	}
 	return defaultGCSRetryBaseDelay
+}
+
+func (g *GCSStore) rateLimitRetryBaseDelay() time.Duration {
+	if g.RateLimitRetryBaseDelay > 0 {
+		return g.RateLimitRetryBaseDelay
+	}
+	return defaultGCSRateLimitBaseDelay
+}
+
+func (g *GCSStore) transientRetryBaseDelay() time.Duration {
+	if g.TransientRetryBaseDelay > 0 {
+		return g.TransientRetryBaseDelay
+	}
+	return defaultGCSTransientBaseDelay
+}
+
+func (g *GCSStore) backoffDelay(err error, attempt int) time.Duration {
+	if errors.Is(err, errGCSPreconditionFailed) {
+		base := g.retryBaseDelay()
+		delay := base * (1 << min(attempt, 4))
+		capDelay := max(250*time.Millisecond, base)
+		if delay > capDelay {
+			delay = capDelay
+		}
+		return delay + gcsRetryJitter(base)
+	}
+	var httpErr *gcsHTTPError
+	if errors.As(err, &httpErr) {
+		var base, capDelay time.Duration
+		if httpErr.StatusCode == http.StatusTooManyRequests {
+			base = g.rateLimitRetryBaseDelay()
+			capDelay = max(3*time.Second, base)
+		} else {
+			base = g.transientRetryBaseDelay()
+			capDelay = max(time.Second, base)
+		}
+		delay := base * (1 << min(attempt, 3))
+		if delay > capDelay {
+			delay = capDelay
+		}
+		delay += gcsRetryJitter(base)
+		if httpErr.RetryAfter > delay {
+			delay = httpErr.RetryAfter
+		}
+		return delay
+	}
+	return g.retryBaseDelay()
 }
 
 func (g *GCSStore) workerHeartbeatRefresh() time.Duration {
@@ -183,7 +313,12 @@ func (g *GCSStore) loadFreshLocked(ctx context.Context, forceUnconditional bool)
 		return storeSnapshot{}, "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return storeSnapshot{}, "", fmt.Errorf("gcs state get HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return storeSnapshot{}, "", &gcsHTTPError{
+			Op:         "get",
+			StatusCode: resp.StatusCode,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			Body:       strings.TrimSpace(string(raw)),
+		}
 	}
 	if len(raw) > maxGCSStateBytes {
 		return storeSnapshot{}, "", fmt.Errorf("gcs state object exceeds %d bytes", maxGCSStateBytes)
@@ -247,7 +382,12 @@ func (g *GCSStore) saveSnapshotLocked(ctx context.Context, snap storeSnapshot, e
 		return fmt.Errorf("%w: %s", errGCSPreconditionFailed, strings.TrimSpace(string(respBody)))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("gcs state put HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return &gcsHTTPError{
+			Op:         "put",
+			StatusCode: resp.StatusCode,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			Body:       strings.TrimSpace(string(respBody)),
+		}
 	}
 
 	newGen := strings.TrimSpace(resp.Header.Get("X-Goog-Generation"))
@@ -273,10 +413,31 @@ func (g *GCSStore) saveSnapshotLocked(ctx context.Context, snap storeSnapshot, e
 	return nil
 }
 
+func (g *GCSStore) loadWithRetry(ctx context.Context, maxAttempts int) (storeSnapshot, string, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		g.ioMu.Lock()
+		snap, gen, err := g.loadFreshLocked(ctx, false)
+		g.ioMu.Unlock()
+		if err == nil {
+			return snap, gen, nil
+		}
+		lastErr = err
+		if !isRetryableGCSErr(err) || attempt == maxAttempts-1 {
+			return storeSnapshot{}, "", err
+		}
+		if serr := sleepWithContext(ctx, g.backoffDelay(err, attempt)); serr != nil {
+			return storeSnapshot{}, "", serr
+		}
+	}
+	return storeSnapshot{}, "", lastErr
+}
+
 func (g *GCSStore) readMem(ctx context.Context) (*MemoryStore, error) {
-	g.ioMu.Lock()
-	snap, _, err := g.loadFreshLocked(ctx, false)
-	g.ioMu.Unlock()
+	snap, _, err := g.loadWithRetry(ctx, min(g.maxRetries(), 3))
 	if err != nil {
 		return nil, err
 	}
@@ -287,14 +448,21 @@ func (g *GCSStore) readMem(ctx context.Context) (*MemoryStore, error) {
 
 func (g *GCSStore) mutate(ctx context.Context, fn func(mem *MemoryStore) (bool, error)) error {
 	maxAttempts := g.maxRetries()
-	base := g.retryBaseDelay()
+	var lastErr error
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		g.ioMu.Lock()
 		snap, gen, err := g.loadFreshLocked(ctx, attempt > 0)
 		if err != nil {
 			g.ioMu.Unlock()
-			return err
+			lastErr = err
+			if !isRetryableGCSErr(err) || attempt == maxAttempts-1 {
+				return err
+			}
+			if serr := sleepWithContext(ctx, g.backoffDelay(err, attempt)); serr != nil {
+				return serr
+			}
+			continue
 		}
 		mem := NewMemoryStore()
 		mem.importSnapshot(snap)
@@ -309,31 +477,22 @@ func (g *GCSStore) mutate(ctx context.Context, fn func(mem *MemoryStore) (bool, 
 		if saveErr == nil {
 			return nil
 		}
-		if !errors.Is(saveErr, errGCSPreconditionFailed) || attempt == maxAttempts-1 {
+		lastErr = saveErr
+		if !isRetryableGCSErr(saveErr) || attempt == maxAttempts-1 {
 			return saveErr
 		}
-
-		delay := base * (1 << min(attempt, 4))
-		if delay > 250*time.Millisecond {
-			delay = 250 * time.Millisecond
+		if serr := sleepWithContext(ctx, g.backoffDelay(saveErr, attempt)); serr != nil {
+			return serr
 		}
-		delay += gcsRetryJitter(base)
-
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
+	}
+	if lastErr != nil {
+		return lastErr
 	}
 	return errGCSPreconditionFailed
 }
 
 func (g *GCSStore) Ping(ctx context.Context) error {
-	g.ioMu.Lock()
-	defer g.ioMu.Unlock()
-	_, _, err := g.loadFreshLocked(ctx, false)
+	_, _, err := g.loadWithRetry(ctx, 2)
 	return err
 }
 
