@@ -282,7 +282,7 @@ steps:
 
 substitutions:
   _REGION: "us-central1"
-  _VERSION: "v1.6.1"
+  _VERSION: "v1.6.2"
   _TAG: ""
   _PUSH: "auto"
 

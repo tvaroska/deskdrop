@@ -19,7 +19,7 @@ import (
 	"github.com/tvaroska/deskdrop/internal/server"
 )
 
-var version = "v1.6.1"
+var version = "v1.6.2"
 
 const defaultWriteTimeout = 180 * time.Second
 
