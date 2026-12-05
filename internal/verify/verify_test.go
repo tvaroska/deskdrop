@@ -627,6 +627,112 @@ func TestM85VerifySiblingCombinatorsAndMalformedSelectorFailClosed(t *testing.T)
 	}
 }
 
+func TestVerifyYouTubeAnalyticsHubSelectors(t *testing.T) {
+	overviewHTML := `<!doctype html><html><head><title>Channel insights - Studio</title></head><body><main>
+		<chip-bar-view-model><div role="tablist">
+			<button role="tab" aria-label="7 days" aria-selected="false">7 days</button>
+			<button role="tab" aria-label="28 days" aria-selected="true">28 days</button>
+		</div></chip-bar-view-model>
+		<yt-card-view-model><h2>Views</h2><ytcp-simple-metric-view-model>2.9K</ytcp-simple-metric-view-model></yt-card-view-model>
+		<yt-card-view-model><h2>Watch time (hours)</h2><ytcp-simple-metric-view-model>18.4</ytcp-simple-metric-view-model></yt-card-view-model>
+		<yt-card-view-model><h2>Subscribers</h2><ytcp-simple-metric-view-model>0</ytcp-simple-metric-view-model></yt-card-view-model>
+		<yt-card-view-model><h2>48-hour views</h2><ytcp-simple-metric-view-model>3,146</ytcp-simple-metric-view-model></yt-card-view-model>
+	</main></body></html>`
+
+	overviewRecipe := contract.Recipe{
+		Name:  "youtube-studio-overview",
+		Topic: "youtube-studio",
+		Steps: []contract.Step{{
+			ID:           "channel_overview",
+			URL:          "https://studio.example.com/channel/example/analytics/hub_overview",
+			WaitSelector: "yt-card-view-model",
+			Selectors: map[string]string{
+				"card_titles":    "yt-card-view-model h2",
+				"simple_metrics": "yt-card-view-model ytcp-simple-metric-view-model",
+			},
+			Fields: map[string]contract.FieldRule{
+				"active_period": {Selector: "button[role='tab'][aria-label*='days'][aria-selected='true']", Optional: true},
+				"views_28d":     {Selector: "yt-card-view-model ytcp-simple-metric-view-model", Optional: true},
+			},
+			Items: &contract.ItemRule{
+				Container: "yt-card-view-model",
+				Limit:     20,
+				Fields: map[string]contract.FieldRule{
+					"card":    {Selector: "h2", MaxChars: 80},
+					"metric":  {Selector: "ytcp-simple-metric-view-model", MaxChars: 120, Optional: true},
+					"summary": {MaxChars: 450, Optional: true},
+				},
+			},
+			Expect: contract.Expectation{MinSelectorHits: 1, MinItems: 4},
+		}},
+	}
+	out1, err := VerifyRecipeOnHTML(overviewRecipe, nil, "channel_overview", overviewHTML, "https://studio.example.com/channel/example/analytics/hub_overview")
+	if err != nil || !out1.Passed {
+		t.Fatalf("channel_overview verify failed: passed=%v err=%v outErr=%s", out1.Passed, err, out1.Error)
+	}
+	if got := out1.StepResult.Fields["active_period"]; got != "28 days" {
+		t.Fatalf("active_period = %#v, want 28 days", got)
+	}
+	if got := out1.StepResult.Fields["views_28d"]; got != "2.9K" {
+		t.Fatalf("views_28d = %#v, want 2.9K", got)
+	}
+	if len(out1.StepResult.Items) != 4 || out1.StepResult.Items[3]["card"] != "48-hour views" || out1.StepResult.Items[3]["metric"] != "3,146" {
+		t.Fatalf("unexpected overview items: %+v", out1.StepResult.Items)
+	}
+
+	shortsHTML := `<!doctype html><html><head><title>Channel insights - Studio</title></head><body><main>
+		<chip-bar-view-model><div role="tablist">
+			<button role="tab" aria-label="All" aria-selected="false">All</button>
+			<button role="tab" aria-label="Shorts" aria-selected="true">Shorts</button>
+		</div></chip-bar-view-model>
+		<yt-card-view-model><h2>Views</h2><ytcp-simple-metric-view-model>2.8K</ytcp-simple-metric-view-model></yt-card-view-model>
+		<yt-card-view-model><h2>How viewers engaged</h2><ytcp-simple-metric-view-model>67.0% Stayed to watch</ytcp-simple-metric-view-model></yt-card-view-model>
+		<yt-card-view-model><h2>Top Shorts</h2><div>Example Short 1.4K</div></yt-card-view-model>
+	</main></body></html>`
+
+	shortsRecipe := contract.Recipe{
+		Name:  "youtube-shorts-reach",
+		Topic: "youtube-shorts",
+		Steps: []contract.Step{{
+			ID:            "shorts_table",
+			URL:           "https://studio.example.com/channel/example/analytics/hub_content",
+			WaitSelector:  "yt-card-view-model",
+			ClickSelector: "button[role='tab'][aria-label='Shorts']",
+			Selectors: map[string]string{
+				"active_tab":  "button[role='tab'][aria-selected='true']",
+				"card_titles": "yt-card-view-model h2",
+			},
+			Fields: map[string]contract.FieldRule{
+				"active_tab":     {Selector: "button[role='tab'][aria-selected='true']", Optional: true},
+				"primary_metric": {Selector: "yt-card-view-model ytcp-simple-metric-view-model", Optional: true},
+			},
+			Items: &contract.ItemRule{
+				Container: "yt-card-view-model",
+				Limit:     20,
+				Fields: map[string]contract.FieldRule{
+					"card":    {Selector: "h2", MaxChars: 80},
+					"metric":  {Selector: "ytcp-simple-metric-view-model", MaxChars: 120, Optional: true},
+					"summary": {MaxChars: 450, Optional: true},
+				},
+			},
+			Expect: contract.Expectation{MinSelectorHits: 1, MinItems: 3},
+		}},
+	}
+	out2, err := VerifyRecipeOnHTML(shortsRecipe, nil, "shorts_table", shortsHTML, "https://studio.example.com/channel/example/analytics/hub_content")
+	if err != nil || !out2.Passed {
+		t.Fatalf("shorts_table verify failed: passed=%v err=%v outErr=%s", out2.Passed, err, out2.Error)
+	}
+	if got := out2.StepResult.Fields["active_tab"]; got != "Shorts" {
+		t.Fatalf("active_tab = %#v, want Shorts", got)
+	}
+	if got := out2.StepResult.Fields["primary_metric"]; got != "2.8K" {
+		t.Fatalf("primary_metric = %#v, want 2.8K", got)
+	}
+	if len(out2.StepResult.Items) != 3 || out2.StepResult.Items[1]["metric"] != "67.0% Stayed to watch" {
+		t.Fatalf("unexpected shorts items: %+v", out2.StepResult.Items)
+	}
+}
+
 func parseHTMLForSelectorTest(t *testing.T, raw string) *html.Node {
 	t.Helper()
 	doc, err := html.Parse(strings.NewReader(raw))

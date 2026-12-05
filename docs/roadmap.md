@@ -4,6 +4,8 @@
 
 `deskdrop` `v1.5.1` (`f32afaa`) is live in production on the GKE relay behind `/desktop` (`10` declarative `2.0` recipes hot-reloaded from `RECIPES_URI` and Vertex AI `adk-go` `healer` active on `global`, serving `/desktop/v1/release/deskdrop.exe` `v1.5.1` for automatic SHA-256 tray self-update). **Milestones `M1`, `M2`, `M4`, `M5`, `M6`, `M7`, and `M8`** are 100% shipped and verified live (`M3.2` live Google Scholar drop removed as out of scope; `28/28 = 100.0%` non-control mutation kill rate on `M8`). No active milestones are currently queued. There is no `TODO.md`.
 
+- **2026-12-05 diagnosis (`#agent-bus` `91d968` `diag_def49d899ffec802`, `62440d` `diag_5f5db53103e843b0`):** Both `2026-11-26T15:56Z`–`15:57Z` failures (`youtube-studio-overview` `channel_overview`, `youtube-shorts-reach` `shorts_table`) resulted from `studio.youtube.com` migrating Analytics Hub (`ytcp-browse-page.ytcpBrowsePageAnalyticsHub`) off Polymer `ytcp-analytics-metric-card` / `ytcp-realtime-activity-card` / `ytcp-table` onto `yt-card-view-model`, `ytcp-simple-metric-view-model`, and `chip-bar-view-model button[role='tab']`. Live `RECIPES_URI` already carries the healed selectors and succeeded deterministically on `win-pc` (`2026-11-26T16:23Z`: `drop_0273aa59106846a4`, `drop_f19d9d1847e66983`); regression coverage added in `internal/verify/verify_test.go`.
+
 ## Milestones at a glance
 
 | # | Milestone | Done when | Target |
