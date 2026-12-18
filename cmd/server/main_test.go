@@ -214,3 +214,23 @@ func TestM813ShutdownServerRuntimeAndCloseJoinErrors(t *testing.T) {
 		t.Fatalf("rt.Close() err = %v, want simulated store close failure", cerr)
 	}
 }
+
+func TestWriteStartupBanner(t *testing.T) {
+	rt, err := buildServerRuntime(mapGetenv(map[string]string{
+		"STORE_BACKEND":   "memory",
+		"STORAGE_BACKEND": "memory",
+		"HEALER_ENABLED":  "false",
+		"ADMIN_TOKEN":     "tok",
+	}), nil)
+	if err != nil {
+		t.Fatalf("buildServerRuntime failed: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	var buf strings.Builder
+	writeStartupBanner(&buf, rt)
+	out := buf.String()
+	if !strings.Contains(out, "deskdrop server (") || !strings.Contains(out, "listening on :8080") {
+		t.Fatalf("writeStartupBanner() = %q, want deskdrop server listening banner", out)
+	}
+}

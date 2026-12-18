@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -237,6 +238,16 @@ func shutdownServerRuntime(ctx context.Context, rt *serverRuntime, logf func(str
 	return errors.Join(errs...)
 }
 
+// Write startup banners to stdout because Go's default logger writes to stderr, which GKE ingests as severity=ERROR.
+func writeStartupBanner(w io.Writer, rt *serverRuntime) {
+	if w == nil || rt == nil || rt.httpSrv == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "%s deskdrop server (%s) listening on %s (store=%s, blobs=%s, healer=%v, write_timeout=%s)\n",
+		time.Now().UTC().Format("2006/01/02 15:04:05"),
+		version, rt.httpSrv.Addr, rt.storeBackend, rt.blobBackend, rt.healerActive, rt.httpSrv.WriteTimeout)
+}
+
 func main() {
 	rt, err := buildServerRuntime(os.Getenv, contract.LoadLocalGuardTerms)
 	if err != nil {
@@ -247,8 +258,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("deskdrop server (%s) listening on %s (store=%s, blobs=%s, healer=%v, write_timeout=%s)",
-			version, rt.httpSrv.Addr, rt.storeBackend, rt.blobBackend, rt.healerActive, rt.httpSrv.WriteTimeout)
+		writeStartupBanner(os.Stdout, rt)
 		if err := rt.httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)
 		}
